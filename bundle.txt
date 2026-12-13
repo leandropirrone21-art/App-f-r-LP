@@ -1,0 +1,506 @@
+=== settings.gradle.kts ===
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "aktien-app"
+include(":app")
+=== build.gradle.kts ===
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+}
+=== gradle.properties ===
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx2g
+=== app/build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+android {
+    namespace = "de.aktien.app"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "de.aktien.app"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+    buildFeatures { compose = true }
+}
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+    implementation("androidx.core:core-ktx:1.13.1")
+}
+=== app/src/main/AndroidManifest.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application
+        android:label="Aktien"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+=== app/src/main/java/de/aktien/app/Data.kt ===
+package de.aktien.app
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import androidx.core.app.NotificationCompat
+import androidx.work.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import kotlin.math.*
+
+data class Quote(val symbol: String, val name: String, val price: Double, val prev: Double, val currency: String) {
+    val changePct: Double get() = if (prev > 0) (price - prev) / prev * 100 else 0.0
+}
+
+data class Alert(val symbol: String, val above: Boolean, val level: Double)
+
+data class Analysis(
+    val score: Int, val sma50: Double, val sma200: Double, val rsi: Double,
+    val mom6: Double, val mom12: Double, val vol: Double, val dd: Double, val label: String
+)
+
+object Api {
+    private fun get(url: String): String {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Android)")
+        c.connectTimeout = 10000
+        c.readTimeout = 15000
+        return c.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    private suspend fun chart(symbol: String, range: String): JSONObject = withContext(Dispatchers.IO) {
+        val s = URLEncoder.encode(symbol, "UTF-8")
+        val txt = get("https://query1.finance.yahoo.com/v8/finance/chart/$s?range=$range&interval=1d")
+        JSONObject(txt).getJSONObject("chart").getJSONArray("result").getJSONObject(0)
+    }
+
+    suspend fun quote(symbol: String): Quote {
+        val m = chart(symbol, "1d").getJSONObject("meta")
+        val p = m.getDouble("regularMarketPrice")
+        val prev = m.optDouble("previousClose", m.optDouble("chartPreviousClose", p))
+        val name = m.optString("shortName", m.optString("longName", symbol))
+        return Quote(symbol, name, p, prev, m.optString("currency", ""))
+    }
+
+    suspend fun closes(symbol: String): List<Double> {
+        val r = chart(symbol, "2y")
+        val arr = r.getJSONObject("indicators").getJSONArray("quote").getJSONObject(0).getJSONArray("close")
+        return (0 until arr.length()).filter { !arr.isNull(it) }.map { arr.getDouble(it) }
+    }
+
+    suspend fun search(q: String): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val enc = URLEncoder.encode(q, "UTF-8")
+        val j = JSONObject(get("https://query2.finance.yahoo.com/v1/finance/search?q=$enc&quotesCount=8&newsCount=0"))
+        val a = j.optJSONArray("quotes") ?: JSONArray()
+        (0 until a.length()).map { a.getJSONObject(it) }.filter { it.has("symbol") }
+            .map { it.getString("symbol") to it.optString("shortname", it.optString("longname", "")) }
+    }
+}
+
+class Store(ctx: Context) {
+    private val p = ctx.getSharedPreferences("aktien", Context.MODE_PRIVATE)
+
+    var watch: List<String>
+        get() {
+            val s = p.getString("watch", null) ?: return listOf("NVDA", "GOOGL", "AMD", "INTC", "SI=F")
+            val a = JSONArray(s)
+            return (0 until a.length()).map { a.getString(it) }
+        }
+        set(v) {
+            val a = JSONArray()
+            v.forEach { a.put(it) }
+            p.edit().putString("watch", a.toString()).apply()
+        }
+
+    var alerts: List<Alert>
+        get() {
+            val s = p.getString("alerts", null) ?: return emptyList()
+            val a = JSONArray(s)
+            return (0 until a.length()).map {
+                val o = a.getJSONObject(it)
+                Alert(o.getString("s"), o.getBoolean("a"), o.getDouble("l"))
+            }
+        }
+        set(v) {
+            val a = JSONArray()
+            v.forEach { a.put(JSONObject().put("s", it.symbol).put("a", it.above).put("l", it.level)) }
+            p.edit().putString("alerts", a.toString()).apply()
+        }
+}
+
+fun sma(c: List<Double>, n: Int): Double = if (c.size >= n) c.takeLast(n).average() else Double.NaN
+
+fun rsi(c: List<Double>, n: Int = 14): Double {
+    if (c.size <= n) return Double.NaN
+    var g = 0.0
+    var l = 0.0
+    for (i in c.size - n until c.size) {
+        val d = c[i] - c[i - 1]
+        if (d > 0) g += d else l -= d
+    }
+    return if (l == 0.0) 100.0 else 100 - 100 / (1 + g / l)
+}
+
+fun analyze(c: List<Double>): Analysis? {
+    if (c.size < 60) return null
+    val last = c.last()
+    val s50 = sma(c, 50)
+    val s200 = sma(c, 200)
+    val r = rsi(c)
+    fun mom(d: Int): Double = if (c.size > d) (last / c[c.size - 1 - d] - 1) * 100 else Double.NaN
+    val m6 = mom(126)
+    val m12 = mom(252)
+    val rets = c.zipWithNext { a, b -> ln(b / a) }
+    val mean = rets.average()
+    val vol = sqrt(rets.map { (it - mean) * (it - mean) }.average()) * sqrt(252.0) * 100
+    var peak = c[0]
+    var dd = 0.0
+    for (x in c) {
+        peak = max(peak, x)
+        dd = min(dd, (x / peak - 1) * 100)
+    }
+    var s = 0
+    if (last > s50) s += 20
+    if (!s200.isNaN() && last > s200) s += 25
+    if (!s200.isNaN() && s50 > s200) s += 10
+    if (!m6.isNaN() && m6 > 0) s += 15
+    if (r in 45.0..70.0) s += 15 else if (r in 30.0..45.0) s += 5
+    if (dd > -25) s += 15
+    val label = when {
+        s >= 70 -> "stark"
+        s >= 40 -> "neutral"
+        else -> "schwach"
+    }
+    return Analysis(s, s50, s200, r, m6, m12, vol, dd, label)
+}
+
+class AlertWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p) {
+    override suspend fun doWork(): Result {
+        val store = Store(applicationContext)
+        val alerts = store.alerts
+        if (alerts.isEmpty()) return Result.success()
+        val left = alerts.toMutableList()
+        for (sym in alerts.map { it.symbol }.distinct()) {
+            val price = try { Api.quote(sym).price } catch (e: Exception) { continue }
+            for (a in alerts.filter { it.symbol == sym }) {
+                if ((a.above && price >= a.level) || (!a.above && price <= a.level)) {
+                    val dir = if (a.above) "über" else "unter"
+                    notify(sym, "Kurs " + "%.2f".format(price) + " ist " + dir + " " + a.level)
+                    left.remove(a)
+                }
+            }
+        }
+        store.alerts = left
+        return Result.success()
+    }
+
+    private fun notify(title: String, text: String) {
+        val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(NotificationChannel("alerts", "Preiswecker", NotificationManager.IMPORTANCE_HIGH))
+        val n = NotificationCompat.Builder(applicationContext, "alerts")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Preiswecker: $title")
+            .setContentText(text)
+            .setAutoCancel(true)
+            .build()
+        nm.notify((title + text).hashCode(), n)
+    }
+}
+
+fun scheduleAlerts(ctx: Context) {
+    val req = PeriodicWorkRequestBuilder<AlertWorker>(15, TimeUnit.MINUTES)
+        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .build()
+    WorkManager.getInstance(ctx).enqueueUniquePeriodicWork("alerts", ExistingPeriodicWorkPolicy.KEEP, req)
+}
+=== app/src/main/java/de/aktien/app/MainActivity.kt ===
+package de.aktien.app
+
+import android.Manifest
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        scheduleAlerts(this)
+        val store = Store(this)
+        setContent {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) { App(store) }
+            }
+        }
+    }
+}
+
+@Composable
+fun QuoteList(symbols: List<String>, quotes: Map<String, Quote>, onClick: (String) -> Unit) {
+    LazyColumn {
+        items(symbols) { s ->
+            val q = quotes[s]
+            Row(
+                Modifier.fillMaxWidth().clickable { onClick(s) }.padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(s, fontWeight = FontWeight.Bold)
+                    Text(q?.name ?: "…", style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                }
+                if (q != null) {
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text("%.2f %s".format(q.price, q.currency))
+                        Text(
+                            "%+.2f %%".format(q.changePct),
+                            color = if (q.changePct >= 0) Color(0xFF2E9E4F) else Color(0xFFD93B3B)
+                        )
+                    }
+                }
+            }
+            HorizontalDivider()
+        }
+    }
+}
+
+@Composable
+fun App(store: Store) {
+    val scope = rememberCoroutineScope()
+    var tab by remember { mutableIntStateOf(1) }
+    val watch = remember { mutableStateListOf<String>().apply { addAll(store.watch) } }
+    val alerts = remember { mutableStateListOf<Alert>().apply { addAll(store.alerts) } }
+    val quotes = remember { mutableStateMapOf<String, Quote>() }
+    var sel by remember { mutableStateOf<String?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    var sortGain by remember { mutableStateOf(false) }
+    var msg by remember { mutableStateOf("") }
+    val markets = listOf(
+        "^GSPC", "^IXIC", "^DJI", "^GDAXI", "^STOXX50E", "^FTSE", "^N225", "^HSI",
+        "GC=F", "SI=F", "CL=F", "EURUSD=X", "BTC-USD"
+    )
+
+    fun refresh() {
+        scope.launch {
+            msg = "Lade…"
+            var fail = 0
+            (markets + watch).distinct().map { s ->
+                async {
+                    try {
+                        quotes[s] = Api.quote(s)
+                    } catch (e: Exception) {
+                        fail++
+                    }
+                    Unit
+                }
+            }.awaitAll()
+            msg = if (fail > 0) "$fail Werte nicht ladbar" else "Aktualisiert"
+        }
+    }
+    LaunchedEffect(Unit) { refresh() }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Aktien-App", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            TextButton(onClick = { refresh() }) { Text("Aktualisieren") }
+        }
+        TabRow(selectedTabIndex = tab) {
+            listOf("Märkte", "Watchlist", "Alarme").forEachIndexed { i, t ->
+                Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
+            }
+        }
+        Text(msg, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
+        Box(Modifier.weight(1f)) {
+            when (tab) {
+                0 -> QuoteList(markets, quotes) { sel = it }
+                1 -> Column {
+                    Row {
+                        TextButton(onClick = { adding = true }) { Text("+ Hinzufügen") }
+                        TextButton(onClick = { sortGain = !sortGain }) {
+                            Text(if (sortGain) "Gewinner zuerst" else "Eigene Reihenfolge")
+                        }
+                    }
+                    val list = if (sortGain) watch.sortedByDescending { quotes[it]?.changePct ?: -999.0 } else watch.toList()
+                    QuoteList(list, quotes) { sel = it }
+                }
+                else -> Column {
+                    Text(
+                        "Prüfung im Hintergrund etwa alle 15 Minuten. Android kann das verzögern.",
+                        Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall
+                    )
+                    LazyColumn {
+                        items(alerts.toList()) { a ->
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    a.symbol + (if (a.above) " ≥ " else " ≤ ") + a.level,
+                                    Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { alerts.remove(a); store.alerts = alerts.toList() }) { Text("Löschen") }
+                            }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        }
+        Text(
+            "Daten inoffiziell, oft ca. 15 Min. verzögert. Keine Anlageberatung.",
+            Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall
+        )
+    }
+
+    sel?.let { s ->
+        var an by remember(s) { mutableStateOf<Analysis?>(null) }
+        var err by remember(s) { mutableStateOf("") }
+        var level by remember(s) { mutableStateOf("") }
+        LaunchedEffect(s) {
+            try {
+                an = analyze(Api.closes(s))
+                if (an == null) err = "Zu wenig Kursdaten"
+            } catch (e: Exception) {
+                err = "Analyse nicht ladbar"
+            }
+        }
+        val addAlert = { above: Boolean ->
+            level.toDoubleOrNull()?.let {
+                alerts.add(Alert(s, above, it))
+                store.alerts = alerts.toList()
+                msg = "Alarm gesetzt für $s"
+                sel = null
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { sel = null },
+            title = { Text(s) },
+            text = {
+                Column {
+                    val a = an
+                    if (a != null) {
+                        Text("Score ${a.score}/100 – ${a.label}", fontWeight = FontWeight.Bold)
+                        Text("SMA50 %.2f · SMA200 %.2f".format(a.sma50, a.sma200))
+                        Text("RSI %.0f · 6M %+.1f %% · 1J %+.1f %%".format(a.rsi, a.mom6, a.mom12))
+                        Text("Volatilität %.0f %% · Max. Rückgang %.0f %%".format(a.vol, a.dd))
+                    } else {
+                        Text(if (err.isEmpty()) "Analyse lädt…" else err)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text("Preiswecker", fontWeight = FontWeight.Bold)
+                    OutlinedTextField(
+                        value = level,
+                        onValueChange = { level = it.replace(',', '.') },
+                        label = { Text("Kurs") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                    )
+                    Row {
+                        TextButton(onClick = { addAlert(true) }) { Text("Wenn über") }
+                        TextButton(onClick = { addAlert(false) }) { Text("Wenn unter") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { sel = null }) { Text("Schließen") } },
+            dismissButton = {
+                if (s in watch) {
+                    TextButton(onClick = {
+                        watch.remove(s)
+                        store.watch = watch.toList()
+                        alerts.removeAll { it.symbol == s }
+                        store.alerts = alerts.toList()
+                        sel = null
+                    }) { Text("Aus Watchlist löschen") }
+                } else {
+                    TextButton(onClick = {
+                        watch.add(s)
+                        store.watch = watch.toList()
+                        sel = null
+                    }) { Text("Zur Watchlist") }
+                }
+            }
+        )
+    }
+
+    if (adding) {
+        var q by remember { mutableStateOf("") }
+        var res by remember { mutableStateOf(listOf<Pair<String, String>>()) }
+        AlertDialog(
+            onDismissRequest = { adding = false },
+            title = { Text("Wert hinzufügen") },
+            text = {
+                Column {
+                    OutlinedTextField(value = q, onValueChange = { q = it }, label = { Text("Name oder Ticker") }, singleLine = true)
+                    Row {
+                        TextButton(onClick = {
+                            scope.launch { res = try { Api.search(q) } catch (e: Exception) { emptyList() } }
+                        }) { Text("Suchen") }
+                        TextButton(onClick = {
+                            val t = q.trim().uppercase()
+                            if (t.isNotEmpty()) {
+                                if (t !in watch) { watch.add(t); store.watch = watch.toList() }
+                                adding = false
+                                refresh()
+                            }
+                        }) { Text("Ticker direkt") }
+                    }
+                    res.forEach { (sym, nm) ->
+                        Text(
+                            "$sym  $nm",
+                            Modifier.fillMaxWidth().clickable {
+                                if (sym !in watch) { watch.add(sym); store.watch = watch.toList() }
+                                adding = false
+                                refresh()
+                            }.padding(8.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { adding = false }) { Text("Abbrechen") } }
+        )
+    }
+}
